@@ -2,18 +2,9 @@
 from math import sqrt
 
 import numpy as np
+import scipy.sparse.linalg
 
 eps = np.finfo(np.float64).eps
-
-
-def _array_module(b):
-    """The array module of `b` (NumPy or CuPy) and its ``aslinearoperator``."""
-    if type(b).__module__.split(".")[0] == "cupy":
-        import cupy
-        from cupyx.scipy.sparse.linalg import aslinearoperator
-        return cupy, aslinearoperator
-    from scipy.sparse.linalg import aslinearoperator
-    return np, aslinearoperator
 
 
 def _norm(xp, a):
@@ -43,9 +34,9 @@ def lsqr(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, *, cal
     """
     Solve ``A x = b``, or ``min ||A x - b||^2 + damp^2 ||x||^2``, by LSQR, on NumPy or CuPy arrays.
 
-    This is :func:`scipy.sparse.linalg.lsqr` (SciPy 1.18) step for step, without its printing. On NumPy arrays it
-    returns exactly what SciPy's does. On CuPy arrays the vectors stay on the GPU and only the scalars LSQR's
-    recurrences need come back to the host, a few per iteration.
+    On NumPy arrays this is :func:`scipy.sparse.linalg.lsqr`. On CuPy arrays it is a port of SciPy's LSQR (SciPy 1.18)
+    that keeps the vectors on the GPU, and brings back to the host only the scalars LSQR's recurrences need, a few per
+    iteration. The port follows SciPy's step for step: on NumPy arrays it returns exactly what SciPy's does.
 
     Parameters:
     -----------
@@ -63,8 +54,18 @@ def lsqr(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, *, cal
     x, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var
         As in :func:`scipy.sparse.linalg.lsqr`. `x` and `var` are arrays of `b`'s module, the rest scalars on the host.
     """
-    xp, aslinearoperator = _array_module(b)
-    A = aslinearoperator(A)
+    if type(b).__module__.split(".")[0] == "cupy":  # pragma: no cover (CI has no GPU)
+        import cupy
+        from cupyx.scipy.sparse.linalg import aslinearoperator
+        return _lsqr(cupy, aslinearoperator(A), b, damp=damp, atol=atol, btol=btol, conlim=conlim, iter_lim=iter_lim,
+                     calc_var=calc_var, x0=x0)
+    return scipy.sparse.linalg.lsqr(A, b, damp=damp, atol=atol, btol=btol, conlim=conlim, iter_lim=iter_lim,
+                                    calc_var=calc_var, x0=x0)
+
+
+def _lsqr(xp, A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, calc_var=False, x0=None):
+    """:func:`scipy.sparse.linalg.lsqr` (SciPy 1.18) step for step, without its printing, on `xp`'s arrays (NumPy or
+    CuPy). `A` is a LinearOperator from `xp`'s ``scipy.sparse.linalg``; the rest are as in :func:`lsqr`."""
     b = xp.atleast_1d(b)
     if b.ndim > 1:
         b = b.squeeze()
