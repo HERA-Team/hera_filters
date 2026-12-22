@@ -39,6 +39,13 @@ def _kron_operator(xp=np, LinearOperator=spla.LinearOperator, nt=60, nf=80, kt=6
     return A, b
 
 
+def _direct_solve(A, b, damp=0.0, x0=None):
+    """The x that minimizes ||A x - b||^2 + damp^2 ||x - x0||^2, by a direct solve with the damping as extra rows."""
+    n = A.shape[1]
+    x0 = np.zeros(n) if x0 is None else x0
+    return np.linalg.lstsq(np.vstack([A, damp * np.eye(n)]), np.concatenate([b, damp * x0]), rcond=None)[0]
+
+
 def _port(A, b, **kwargs):
     """The port of SciPy's LSQR that lsqr runs on CuPy arrays, run on NumPy arrays."""
     return _lsqr(np, spla.aslinearoperator(A), b, **kwargs)
@@ -76,8 +83,9 @@ def test_port_matches_scipy_sparse():
     _assert_identical(_port(A, b), spla.lsqr(A, b))
 
 
-@pytest.mark.parametrize("kwargs", [dict(calc_var=True), dict(x0=np.full(40, 0.1 + 0.1j)), dict(iter_lim=5),
-                                    dict(atol=0, btol=0, conlim=10), dict(atol=0, btol=0, conlim=0)])
+@pytest.mark.parametrize("kwargs", [dict(x0=np.full(40, 0.1 + 0.1j)), dict(damp=0.05, x0=np.full(40, 0.1 + 0.1j)),
+                                    dict(iter_lim=5), dict(atol=0, btol=0, conlim=10),
+                                    dict(atol=0, btol=0, conlim=0)])
 def test_port_matches_scipy_options(kwargs):
     A, b = _dense(120, 40, True, cond=1e6)
     result = _port(A, b, **kwargs)
@@ -86,6 +94,26 @@ def test_port_matches_scipy_options(kwargs):
         assert result[1] == 7
     if kwargs.get("conlim") == 10:
         assert result[1] == 3
+
+
+@pytest.mark.parametrize("damp", [0.0, 0.05])
+def test_lsqr_var_matches_scipy_real(damp):
+    A, b = _dense(120, 40, False)
+    _assert_identical(lsqr(A, b, damp=damp, calc_var=True), spla.lsqr(A, b, damp=damp, calc_var=True))
+
+
+@pytest.mark.parametrize("damp", [0.0, 0.3])
+@pytest.mark.parametrize("A_complex, b_complex", [(False, False), (False, True), (True, False), (True, True)])
+def test_lsqr_var_is_inverse_diagonal(A_complex, b_complex, damp):
+    # var sums over LSQR's iterations, and reaches the diagonal of the inverse at the n-th
+    n = 12
+    A, _ = _dense(60, n, A_complex, cond=5)
+    _, b = _dense(60, n, b_complex, seed=1)
+    result = lsqr(A, b, damp=damp, atol=0, btol=0, conlim=0, iter_lim=n, calc_var=True)
+    assert result[2] == n
+    assert result[9].dtype == float
+    expected = np.diag(np.linalg.inv(A.conj().T @ A + damp**2 * np.eye(n))).real
+    np.testing.assert_allclose(result[9], expected, rtol=1e-6)
 
 
 @pytest.mark.parametrize("consistent", [False, True])
@@ -110,13 +138,14 @@ def test_port_matches_scipy_tiny_damp(seed):
 
 
 @pytest.mark.parametrize("damp", [0.0, 0.05])
+@pytest.mark.parametrize("x0", [None, np.linspace(-3, 3, 40) + 2j])
 @pytest.mark.parametrize("scale", [1e-6, 1, 1e6])
-def test_port_solves_least_squares(damp, scale):
-    # against a direct solve of the same problem, with the damping as extra rows
+def test_port_solves_least_squares(damp, x0, scale):
     A, b = _dense(120, 40, True, cond=100)
     b = scale * b
-    expected = np.linalg.lstsq(np.vstack([A, damp * np.eye(40)]), np.concatenate([b, np.zeros(40)]), rcond=None)[0]
-    x = _port(A, b, damp=damp, atol=1e-12, btol=1e-12, iter_lim=1000)[0]
+    x0 = None if x0 is None else scale * x0
+    expected = _direct_solve(A, b, damp, x0)
+    x = _port(A, b, damp=damp, x0=x0, atol=1e-12, btol=1e-12, iter_lim=1000)[0]
     np.testing.assert_allclose(x, expected, rtol=0, atol=1e-8 * np.linalg.norm(expected))
 
 
@@ -164,9 +193,9 @@ def test_lsqr_numpy_is_scipy(monkeypatch):
 
     monkeypatch.setattr(spla, "lsqr", spy)
     A, b = _dense(50, 20, True)
-    kwargs = dict(damp=0.05, iter_lim=7, calc_var=True)
+    kwargs = dict(damp=0.05, iter_lim=7)
     _assert_identical(lsqr(A, b, **kwargs), scipy_lsqr(A, b, **kwargs))
-    assert calls == [dict(damp=0.05, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=7, calc_var=True, x0=None)]
+    assert calls == [dict(damp=0.05, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=7, x0=None)]
 
 
 @pytest.fixture
@@ -192,12 +221,24 @@ def _assert_cupy_close(cupy, result, expected):  # pragma: no cover (CI has no G
 
 
 @pytest.mark.parametrize("kwargs", [dict(), dict(damp=0.05), dict(calc_var=True), dict(x0=np.full(100, 0.1 + 0.1j)),
-                                    dict(iter_lim=5), dict(atol=0, btol=0, conlim=10)])
-def test_lsqr_cupy_matches_scipy(cupy, kwargs):  # pragma: no cover (CI has no GPU)
+                                    dict(damp=0.05, x0=np.full(100, 0.1 + 0.1j)), dict(iter_lim=5),
+                                    dict(atol=0, btol=0, conlim=10)])
+def test_lsqr_cupy_matches_numpy(cupy, kwargs):  # pragma: no cover (CI has no GPU)
     # a well-conditioned A: LSQR's iterates before convergence depend on rounding when A is ill-conditioned
     A, b = _dense(300, 100, True, cond=3)
     kwargs = {"atol": 1e-10, "btol": 1e-10, **kwargs}
-    _assert_cupy_close(cupy, lsqr(cupy.asarray(A), cupy.asarray(b), **kwargs), spla.lsqr(A, b, **kwargs))
+    _assert_cupy_close(cupy, lsqr(cupy.asarray(A), cupy.asarray(b), **kwargs), lsqr(A, b, **kwargs))
+
+
+@pytest.mark.parametrize("damp", [0.0, 0.05])
+@pytest.mark.parametrize("x0", [None, np.linspace(-3, 3, 100) + 2j])
+def test_lsqr_cupy_solves_ill_conditioned(cupy, damp, x0):  # pragma: no cover (CI has no GPU)
+    # the solution only: how many iterations it takes depends on rounding
+    A, b = _dense(300, 100, True, cond=1e3)
+    expected = _direct_solve(A, b, damp, x0)
+    x = lsqr(cupy.asarray(A), cupy.asarray(b), damp=damp, x0=x0, atol=1e-12, btol=1e-12, iter_lim=5000)[0]
+    assert isinstance(x, cupy.ndarray)
+    np.testing.assert_allclose(cupy.asnumpy(x), expected, rtol=0, atol=1e-7 * np.linalg.norm(expected))
 
 
 def test_lsqr_cupy_zero_rhs(cupy):  # pragma: no cover (CI has no GPU)

@@ -32,11 +32,13 @@ def _sym_ortho(a, b):
 
 def lsqr(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, *, calc_var=False, x0=None):
     """
-    Solve ``A x = b``, or ``min ||A x - b||^2 + damp^2 ||x||^2``, by LSQR, on NumPy or CuPy arrays.
+    Solve ``A x = b``, or ``min ||A x - b||^2 + damp^2 ||x - x0||^2``, by LSQR, on NumPy or CuPy arrays. `x0` is zero
+    unless given.
 
-    On NumPy arrays this is :func:`scipy.sparse.linalg.lsqr`. On CuPy arrays it is a port of SciPy's LSQR (SciPy 1.18)
-    that keeps the vectors on the GPU, and brings back to the host only the scalars LSQR's recurrences need, a few per
-    iteration. The port follows SciPy's step for step: on NumPy arrays it returns exactly what SciPy's does.
+    On NumPy arrays without `calc_var` this is :func:`scipy.sparse.linalg.lsqr`. Otherwise it is a port of SciPy's LSQR
+    (SciPy 1.18) that, on CuPy arrays, keeps the vectors on the GPU, and brings back to the host only the scalars LSQR's
+    recurrences need, a few per iteration. The port follows SciPy's step for step: on NumPy arrays it returns exactly
+    what SciPy's does, except for `var` when `A`, `b` or `x0` is complex.
 
     Parameters:
     -----------
@@ -52,20 +54,25 @@ def lsqr(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, *, cal
     Returns:
     --------
     x, istop, itn, r1norm, r2norm, anorm, acond, arnorm, xnorm, var
-        As in :func:`scipy.sparse.linalg.lsqr`. `x` and `var` are arrays of `b`'s module, the rest scalars on the host.
+        As in :func:`scipy.sparse.linalg.lsqr`, except that `var` is always real, and estimates the diagonal of
+        ``(A^H A + damp^2 I)^-1`` for complex problems as well as real ones. `x` and `var` are arrays of `b`'s module,
+        the rest scalars on the host.
     """
     if type(b).__module__.split(".")[0] == "cupy":  # pragma: no cover (CI has no GPU)
         import cupy
         from cupyx.scipy.sparse.linalg import aslinearoperator
         return _lsqr(cupy, aslinearoperator(A), b, damp=damp, atol=atol, btol=btol, conlim=conlim, iter_lim=iter_lim,
                      calc_var=calc_var, x0=x0)
-    return scipy.sparse.linalg.lsqr(A, b, damp=damp, atol=atol, btol=btol, conlim=conlim, iter_lim=iter_lim,
-                                    calc_var=calc_var, x0=x0)
+    if calc_var:
+        return _lsqr(np, scipy.sparse.linalg.aslinearoperator(A), b, damp=damp, atol=atol, btol=btol, conlim=conlim,
+                     iter_lim=iter_lim, calc_var=True, x0=x0)
+    return scipy.sparse.linalg.lsqr(A, b, damp=damp, atol=atol, btol=btol, conlim=conlim, iter_lim=iter_lim, x0=x0)
 
 
 def _lsqr(xp, A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, calc_var=False, x0=None):
-    """:func:`scipy.sparse.linalg.lsqr` (SciPy 1.18) step for step, without its printing, on `xp`'s arrays (NumPy or
-    CuPy). `A` is a LinearOperator from `xp`'s ``scipy.sparse.linalg``; the rest are as in :func:`lsqr`."""
+    """:func:`scipy.sparse.linalg.lsqr` (SciPy 1.18) step for step, without its printing and with a real `var`, on
+    `xp`'s arrays (NumPy or CuPy). `A` is a LinearOperator from `xp`'s ``scipy.sparse.linalg``; the rest are as in
+    :func:`lsqr`."""
     b = xp.atleast_1d(b)
     if b.ndim > 1:
         b = b.squeeze()
@@ -176,7 +183,7 @@ def _lsqr(xp, A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, c
         ddnorm = ddnorm + _norm(xp, dk)**2
 
         if calc_var:
-            var = var + dk**2
+            var = var + abs(dk)**2  # SciPy's dk**2 is wrong for complex dk
 
         # Use a plane rotation on the right to eliminate the
         # super-diagonal element (theta) of the upper-bidiagonal matrix.
