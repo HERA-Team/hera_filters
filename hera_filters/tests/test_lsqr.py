@@ -109,9 +109,37 @@ def test_port_matches_scipy_tiny_damp(seed):
     _assert_identical(_port(A, b, damp=1e-12, atol=0, btol=0), spla.lsqr(A, b, damp=1e-12, atol=0, btol=0))
 
 
+@pytest.mark.parametrize("damp", [0.0, 0.05])
+@pytest.mark.parametrize("scale", [1e-6, 1, 1e6])
+def test_port_solves_least_squares(damp, scale):
+    # against a direct solve of the same problem, with the damping as extra rows
+    A, b = _dense(120, 40, True, cond=100)
+    b = scale * b
+    expected = np.linalg.lstsq(np.vstack([A, damp * np.eye(40)]), np.concatenate([b, np.zeros(40)]), rcond=None)[0]
+    x = _port(A, b, damp=damp, atol=1e-12, btol=1e-12, iter_lim=1000)[0]
+    np.testing.assert_allclose(x, expected, rtol=0, atol=1e-8 * np.linalg.norm(expected))
+
+
+@pytest.mark.parametrize("scale", [2.0**-20, 1.0])
+@pytest.mark.parametrize("damp", [0.0, 1.0])
+def test_port_matches_scipy_exact_breakdown(scale, damp):
+    # b is one of A's columns, so the second u is exactly zero and cannot be normalized
+    A, b = np.eye(4, 2), scale * np.eye(4)[0]
+    result = _port(A, b, damp=damp, atol=0, btol=0)
+    _assert_identical(result, spla.lsqr(A, b, damp=damp, atol=0, btol=0))
+    np.testing.assert_allclose(result[0], [scale / (1 + damp**2), 0], rtol=1e-14)
+
+
 def test_sym_ortho_zero_inputs():
     assert _sym_ortho(-3.0, 0) == (-1.0, 0, 3.0)
     assert _sym_ortho(0, 2.0) == (0, 1.0, 2.0)
+
+
+@pytest.mark.parametrize("a, b", [(3.0, 4.0), (4.0, 3.0), (-3.0, 4.0), (4.0, -3.0), (-4.0, -3.0), (1.0, 1.0),
+                                  (1.0, 5.0), (5.0, 1.0)])
+def test_sym_ortho_rotates(a, b):
+    c, s, r = _sym_ortho(a, b)
+    np.testing.assert_allclose([c * a + s * b, -s * a + c * b, c**2 + s**2], [r, 0, 1], rtol=0, atol=1e-14)
 
 
 def test_port_matches_scipy_zero_rhs():
@@ -141,24 +169,43 @@ def test_lsqr_numpy_is_scipy(monkeypatch):
     assert calls == [dict(damp=0.05, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=7, calc_var=True, x0=None)]
 
 
-def test_lsqr_cupy_matches_scipy():  # pragma: no cover (CI has no GPU)
-    # the GPU sums in a different order, and those rounding differences grow with A's condition number
+@pytest.fixture
+def cupy():  # pragma: no cover (CI has no GPU)
     cupy = pytest.importorskip("cupy")
     try:
         if cupy.cuda.runtime.getDeviceCount() == 0:
             pytest.skip("no CUDA device")
     except cupy.cuda.runtime.CUDARuntimeError:
         pytest.skip("no CUDA device")
+    return cupy
 
-    A, b = _dense(300, 100, True)
-    expected = spla.lsqr(A, b, damp=0.05, atol=1e-10, btol=1e-10)
-    result = lsqr(cupy.asarray(A), cupy.asarray(b), damp=0.05, atol=1e-10, btol=1e-10)
+
+def _assert_cupy_close(cupy, result, expected):  # pragma: no cover (CI has no GPU)
+    # the GPU sums in a different order, and those rounding differences grow with A's condition number
     assert isinstance(result[0], cupy.ndarray)
     assert result[1:3] == expected[1:3]
-    np.testing.assert_allclose(cupy.asnumpy(result[0]), expected[0], rtol=0, atol=1e-8 * np.linalg.norm(expected[0]))
+    for k in (0, 9):  # x and var
+        tol = 1e-8 * np.linalg.norm(expected[k])
+        np.testing.assert_allclose(cupy.asnumpy(result[k]), expected[k], rtol=0, atol=tol)
+    for k in (3, 4, 8):  # r1norm, r2norm and xnorm
+        np.testing.assert_allclose(result[k], expected[k], rtol=1e-8)
 
-    expected = spla.lsqr(*_kron_operator(np), atol=1e-8, btol=1e-8)
+
+@pytest.mark.parametrize("kwargs", [dict(), dict(damp=0.05), dict(calc_var=True), dict(x0=np.full(100, 0.1 + 0.1j)),
+                                    dict(iter_lim=5), dict(atol=0, btol=0, conlim=10)])
+def test_lsqr_cupy_matches_scipy(cupy, kwargs):  # pragma: no cover (CI has no GPU)
+    # a well-conditioned A: LSQR's iterates before convergence depend on rounding when A is ill-conditioned
+    A, b = _dense(300, 100, True, cond=3)
+    kwargs = {"atol": 1e-10, "btol": 1e-10, **kwargs}
+    _assert_cupy_close(cupy, lsqr(cupy.asarray(A), cupy.asarray(b), **kwargs), spla.lsqr(A, b, **kwargs))
+
+
+def test_lsqr_cupy_zero_rhs(cupy):  # pragma: no cover (CI has no GPU)
+    A, _ = _dense(50, 20, True)
+    _assert_cupy_close(cupy, lsqr(cupy.asarray(A), cupy.zeros(50)), spla.lsqr(A, np.zeros(50)))
+
+
+def test_lsqr_cupy_operator(cupy):  # pragma: no cover (CI has no GPU)
     from cupyx.scipy.sparse.linalg import LinearOperator
-    result = lsqr(*_kron_operator(cupy, LinearOperator), atol=1e-8, btol=1e-8)
-    assert result[1] == expected[1]
-    np.testing.assert_allclose(cupy.asnumpy(result[0]), expected[0], rtol=0, atol=1e-8 * np.linalg.norm(expected[0]))
+    expected = spla.lsqr(*_kron_operator(np), atol=1e-8, btol=1e-8)
+    _assert_cupy_close(cupy, lsqr(*_kron_operator(cupy, LinearOperator), atol=1e-8, btol=1e-8), expected)
